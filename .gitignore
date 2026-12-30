@@ -3,3 +3,5 @@ atlc*
 env/
 *.bmp
 *.bin
+__pycache__/
+.venv/

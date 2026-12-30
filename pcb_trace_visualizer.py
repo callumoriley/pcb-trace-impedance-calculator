@@ -1,565 +1,513 @@
-"""
-PCB Trace Cross-Section Visualizer with ATLC Integration
-A GUI application for generating BMP images of various PCB trace geometries
-and calculating transmission line parameters using ATLC
-"""
+"""Interactive PCB trace cross-sections and ATLC impedance calculations."""
 
+import shutil
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-from matplotlib.patches import Rectangle, Polygon
-import numpy as np
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from PIL import Image
-import io
-import subprocess
+from threading import Event
+from tkinter import filedialog, font, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+from cross_section import LABELS, MM_PER_MIL, TYPES, build_section, defaults
+from preview import MATERIALS, PALETTE, Preview, type_icon
+from solver import SolverError, dielectric_args, solve
+
+BG = "#eff3f6"
+INK = "#122b3c"
+MUTED = "#516679"
+ACCENT = "#006f65"
+LINE = "#d4dfe5"
+ERROR = "#b43936"
 
 
 class PCBTraceVisualizer:
     def __init__(self, root):
         self.root = root
-        self.root.title("PCB Trace Visualizer with ATLC")
-        self.root.geometry("1000x850")
-        
-        # Configure style
-        style = ttk.Style()
-        style.theme_use('clam')
-        
-        # Color scheme
-        self.colors = {
-            'copper': '#00FF00',  # Green for ground planes
-            'substrate': '#C8A870',  # Yellowish-brown for dielectric
-            'solder_mask': '#1B4332',
-            'air': '#FFFFFF',  # White for air
-            'background': '#FFFFFF',  # White background
-            'signal': '#FF0000',  # Red for single-ended signal
-            'signal_pos': '#FF0000',  # Red for positive differential
-            'signal_neg': '#0000FF'  # Blue for negative differential
-        }
-        
-        # Configure custom styles
-        style.configure('Title.TLabel', font=('Segoe UI', 16, 'bold'), foreground='#2C3E50')
-        style.configure('Section.TLabel', font=('Segoe UI', 11, 'bold'), foreground='#34495E')
-        style.configure('Input.TLabel', font=('Segoe UI', 9), foreground='#555555')
-        style.configure('Custom.TButton', font=('Segoe UI', 10))
-        
-        self.setup_ui()
-        
-    def setup_ui(self):
-        """Set up the user interface"""
-        # Main container
-        main_frame = ttk.Frame(self.root, padding="10")
-        main_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
-        
-        # Configure grid weights
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(0, weight=1)
-        main_frame.columnconfigure(1, weight=1)
-        main_frame.rowconfigure(1, weight=3)  # Give more weight to visualization row
-        main_frame.rowconfigure(2, weight=1)  # Output panel row
-        
-        # Title
-        title_label = ttk.Label(main_frame, text="PCB Trace Visualizer with ATLC", 
-                                style='Title.TLabel')
-        title_label.grid(row=0, column=0, columnspan=2, pady=(0, 15), sticky=tk.W)
-        
-        # Left panel - Controls
-        self.setup_control_panel(main_frame)
-        
-        # Right panel - Visualization
-        self.setup_visualization_panel(main_frame)
-        
-        # Bottom panel - ATLC Output
-        self.setup_output_panel(main_frame)
-        
-    def setup_control_panel(self, parent):
-        """Set up the control panel with inputs"""
-        control_frame = ttk.Frame(parent, padding="10", relief=tk.GROOVE, borderwidth=2)
-        control_frame.grid(row=1, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), padx=(0, 10))
-        
-        # Trace type selection
-        ttk.Label(control_frame, text="Trace Type", style='Section.TLabel').grid(
-            row=0, column=0, columnspan=2, pady=(0, 10), sticky=tk.W)
-        
-        self.trace_type = tk.StringVar(value="microstrip")
-        trace_types = [
-            ("Microstrip", "microstrip"),
-            ("Stripline", "stripline"),
-            ("Differential Pair", "differential_pair"),
-            ("Coplanar Differential", "coplanar_differential"),
-            ("Coplanar Waveguide", "coplanar_waveguide")
-        ]
-        
-        for i, (text, value) in enumerate(trace_types, start=1):
-            ttk.Radiobutton(control_frame, text=text, variable=self.trace_type, 
-                           value=value, command=self.update_input_fields).grid(
-                row=i, column=0, columnspan=2, sticky=tk.W, pady=2)
-        
-        # Input fields frame
-        self.input_frame = ttk.Frame(control_frame)
-        self.input_frame.grid(row=len(trace_types)+1, column=0, columnspan=2, 
-                             pady=(15, 0), sticky=(tk.W, tk.E, tk.N, tk.S))
-        
-        # Store entry widgets
-        self.entries = {}
-        
-        # Initialize with microstrip fields
-        self.update_input_fields()
-        
-        # Buttons
-        button_frame = ttk.Frame(control_frame)
-        button_frame.grid(row=len(trace_types)+2, column=0, columnspan=2, pady=(15, 0))
-        
-        ttk.Button(button_frame, text="Generate", command=self.generate_visualization,
-                  style='Custom.TButton').pack(side=tk.LEFT, padx=5)
-        ttk.Button(button_frame, text="Save BMP and Calculate Zo", command=self.save_bmp,
-                  style='Custom.TButton').pack(side=tk.LEFT, padx=5)
-        
-    def setup_visualization_panel(self, parent):
-        """Set up the visualization panel"""
-        viz_frame = ttk.Frame(parent, relief=tk.GROOVE, borderwidth=2)
-        viz_frame.grid(row=1, column=1, sticky=(tk.W, tk.E, tk.N, tk.S))
-        
-        # Create matplotlib figure with white background
-        self.fig, self.ax = plt.subplots(figsize=(6, 5), facecolor='white')
-        self.ax.set_aspect('equal')
-        self.ax.set_facecolor(self.colors['air'])
-        
-        # Embed in tkinter
-        self.canvas = FigureCanvasTkAgg(self.fig, master=viz_frame)
-        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
-        
-        # Initial message
-        self.ax.text(0.5, 0.5, 'Click "Generate" to visualize',
-                    ha='center', va='center', fontsize=14, color='#7F8C8D',
-                    transform=self.ax.transAxes)
-        self.ax.set_xlim(0, 1)
-        self.ax.set_ylim(0, 1)
-        self.ax.axis('off')
-        self.canvas.draw()
-        
-    def setup_output_panel(self, parent):
-        """Set up the ATLC output panel"""
-        output_frame = ttk.Frame(parent, relief=tk.GROOVE, borderwidth=2, padding="10")
-        output_frame.grid(row=2, column=0, columnspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(10, 0))
-        
-        # Label
-        ttk.Label(output_frame, text="ATLC Output:", style='Section.TLabel').pack(anchor=tk.W, pady=(0, 5))
-        
-        # Text widget with scrollbar
-        text_frame = ttk.Frame(output_frame)
-        text_frame.pack(fill=tk.BOTH, expand=True)
-        
-        scrollbar = ttk.Scrollbar(text_frame)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        
-        self.output_text = tk.Text(text_frame, height=8, wrap=tk.WORD, 
-                                   yscrollcommand=scrollbar.set,
-                                   font=('Courier', 9),
-                                   bg='#F8F9FA', fg='#2C3E50')
-        self.output_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scrollbar.config(command=self.output_text.yview)
-        
-        # Initial message
-        self.output_text.insert('1.0', 'ATLC output will appear here after saving and calculating...')
-        self.output_text.config(state=tk.DISABLED)
-        
-    def update_input_fields(self):
-        """Update input fields based on selected trace type"""
-        # Clear existing fields
-        for widget in self.input_frame.winfo_children():
-            widget.destroy()
-        self.entries.clear()
-        
-        # Define fields for each trace type
-        field_definitions = {
-            'microstrip': [
-                ('Trace Width (mm)', 'width', '0.5'),
-                ('Trace Thickness (mm)', 'thickness', '0.035'),
-                ('Substrate Height (mm)', 'substrate_h', '1.6'),
-                ('Solder Mask Thickness (mm)', 'mask_thickness', '0.025'),
-                ('Dielectric Constant (Er)', 'dielectric_er', '4.4')
-            ],
-            'stripline': [
-                ('Trace Width (mm)', 'width', '0.5'),
-                ('Trace Thickness (mm)', 'thickness', '0.035'),
-                ('Substrate Height (mm)', 'substrate_h', '1.6'),
-                ('Top Dielectric (mm)', 'top_dielectric', '0.8'),
-                ('Dielectric Constant (Er)', 'dielectric_er', '4.4')
-            ],
-            'differential_pair': [
-                ('Trace Width (mm)', 'width', '0.4'),
-                ('Trace Thickness (mm)', 'thickness', '0.035'),
-                ('Trace Spacing (mm)', 'spacing', '0.3'),
-                ('Substrate Height (mm)', 'substrate_h', '1.6'),
-                ('Solder Mask Thickness (mm)', 'mask_thickness', '0.025'),
-                ('Dielectric Constant (Er)', 'dielectric_er', '4.4')
-            ],
-            'coplanar_differential': [
-                ('Trace Width (mm)', 'width', '0.4'),
-                ('Trace Thickness (mm)', 'thickness', '0.035'),
-                ('Trace Spacing (mm)', 'spacing', '0.3'),
-                ('Ground Gap (mm)', 'ground_gap', '0.2'),
-                ('Ground Width (mm)', 'ground_width', '1.0'),
-                ('Substrate Height (mm)', 'substrate_h', '1.6'),
-                ('Dielectric Constant (Er)', 'dielectric_er', '4.4')
-            ],
-            'coplanar_waveguide': [
-                ('Trace Width (mm)', 'width', '0.5'),
-                ('Trace Thickness (mm)', 'thickness', '0.035'),
-                ('Ground Gap (mm)', 'ground_gap', '0.2'),
-                ('Ground Width (mm)', 'ground_width', '1.5'),
-                ('Substrate Height (mm)', 'substrate_h', '1.6'),
-                ('Dielectric Constant (Er)', 'dielectric_er', '4.4')
-            ]
-        }
-        
-        fields = field_definitions[self.trace_type.get()]
-        
-        # Create input fields
-        for i, (label, key, default) in enumerate(fields):
-            ttk.Label(self.input_frame, text=label, style='Input.TLabel').grid(
-                row=i, column=0, sticky=tk.W, pady=5, padx=(0, 10))
-            
-            entry = ttk.Entry(self.input_frame, width=15)
-            entry.insert(0, default)
-            entry.grid(row=i, column=1, sticky=(tk.W, tk.E), pady=5)
-            self.entries[key] = entry
-            
-    def get_dimensions(self):
-        """Get dimensions from entry fields"""
-        dims = {}
-        for key, entry in self.entries.items():
-            try:
-                dims[key] = float(entry.get())
-                if dims[key] <= 0:
-                    raise ValueError(f"{key} must be positive")
-            except ValueError as e:
-                messagebox.showerror("Invalid Input", f"Error in {key}: {str(e)}")
-                return None
-        return dims
-    
-    def generate_visualization(self):
-        """Generate the trace cross-section visualization"""
-        dims = self.get_dimensions()
-        if dims is None:
-            return
-        
-        # Clear previous plot
-        self.ax.clear()
-        self.ax.set_aspect('equal')
-        self.ax.set_facecolor(self.colors['air'])
-        
-        trace_type = self.trace_type.get()
-        
-        # Generate appropriate trace
-        if trace_type == 'microstrip':
-            self.draw_microstrip(dims)
-        elif trace_type == 'stripline':
-            self.draw_stripline(dims)
-        elif trace_type == 'differential_pair':
-            self.draw_differential_pair(dims)
-        elif trace_type == 'coplanar_differential':
-            self.draw_coplanar_differential(dims)
-        elif trace_type == 'coplanar_waveguide':
-            self.draw_coplanar_waveguide(dims)
-        
-        # Clean visualization - no decorations
-        self.ax.axis('off')
-        
-        self.canvas.draw()
-        
-    def draw_microstrip(self, dims):
-        """Draw microstrip cross-section"""
-        w = dims['width']
-        t = dims['thickness']
-        h = dims['substrate_h']
-        m = dims['mask_thickness']
-        
-        # Calculate total width for centering
-        total_w = max(w * 3, 5.0)
-        
-        # Substrate
-        substrate = Rectangle((-total_w/2, -h), total_w, h, 
-                             facecolor=self.colors['substrate'], 
-                             edgecolor='none', linewidth=0)
-        self.ax.add_patch(substrate)
-        
-        # Trace (red for signal)
-        trace = Rectangle((-w/2, 0), w, t,
-                         facecolor=self.colors['signal'],
-                         edgecolor='none', linewidth=0)
-        self.ax.add_patch(trace)
-        
-        # Ground plane (green copper)
-        ground = Rectangle((-total_w/2, -h-t), total_w, t,
-                          facecolor=self.colors['copper'],
-                          edgecolor='none', linewidth=0)
-        self.ax.add_patch(ground)
-        
-        self.ax.set_xlim(-total_w/2, total_w/2)
-        self.ax.set_ylim(-h-t, t + m)
-        
-    def draw_stripline(self, dims):
-        """Draw stripline cross-section"""
-        w = dims['width']
-        t = dims['thickness']
-        h = dims['substrate_h']
-        top_d = dims['top_dielectric']
-        
-        total_w = max(w * 3, 5.0)
-        
-        # Bottom substrate
-        bottom_sub = Rectangle((-total_w/2, -h + top_d), total_w, h - top_d,
-                              facecolor=self.colors['substrate'],
-                              edgecolor='none', linewidth=0)
-        self.ax.add_patch(bottom_sub)
-        
-        # Top substrate
-        top_sub = Rectangle((-total_w/2, t), total_w, top_d,
-                           facecolor=self.colors['substrate'],
-                           edgecolor='none', linewidth=0)
-        self.ax.add_patch(top_sub)
-        
-        # Trace (red for signal)
-        trace = Rectangle((-w/2, 0), w, t,
-                         facecolor=self.colors['signal'],
-                         edgecolor='none', linewidth=0)
-        self.ax.add_patch(trace)
-        
-        # Ground planes (green copper)
-        gnd_bottom = Rectangle((-total_w/2, -h + top_d - 0.035), total_w, 0.035,
-                               facecolor=self.colors['copper'],
-                               edgecolor='none', linewidth=0)
-        gnd_top = Rectangle((-total_w/2, top_d + t), total_w, 0.035,
-                           facecolor=self.colors['copper'],
-                           edgecolor='none', linewidth=0)
-        self.ax.add_patch(gnd_bottom)
-        self.ax.add_patch(gnd_top)
-        
-        self.ax.set_xlim(-total_w/2, total_w/2)
-        self.ax.set_ylim(-h + top_d - 0.5, top_d + t + 0.035)
-        
-    def draw_differential_pair(self, dims):
-        """Draw differential pair cross-section"""
-        w = dims['width']
-        t = dims['thickness']
-        s = dims['spacing']
-        h = dims['substrate_h']
-        m = dims['mask_thickness']
-        
-        total_w = max((w * 2 + s) * 2, 5.0)
-        
-        # Substrate
-        substrate = Rectangle((-total_w/2, -h), total_w, h,
-                             facecolor=self.colors['substrate'],
-                             edgecolor='none', linewidth=0)
-        self.ax.add_patch(substrate)
-        
-        # Ground plane (green copper)
-        ground = Rectangle((-total_w/2, -h-t), total_w, t,
-                          facecolor=self.colors['copper'],
-                          edgecolor='none', linewidth=0)
-        self.ax.add_patch(ground)
-        
-        # Left trace (red for positive)
-        trace_left = Rectangle((-s/2 - w, 0), w, t,
-                              facecolor=self.colors['signal_pos'],
-                              edgecolor='none', linewidth=0)
-        self.ax.add_patch(trace_left)
-        
-        # Right trace (blue for negative)
-        trace_right = Rectangle((s/2, 0), w, t,
-                               facecolor=self.colors['signal_neg'],
-                               edgecolor='none', linewidth=0)
-        self.ax.add_patch(trace_right)
-        
-        self.ax.set_xlim(-total_w/2, total_w/2)
-        self.ax.set_ylim(-h-t, t + m)
-        
-    def draw_coplanar_differential(self, dims):
-        """Draw coplanar differential pair cross-section"""
-        w = dims['width']
-        t = dims['thickness']
-        s = dims['spacing']
-        g = dims['ground_gap']
-        gw = dims['ground_width']
-        h = dims['substrate_h']
-        
-        total_w = 2 * (gw + g + w + s/2)
-        
-        # Substrate
-        substrate = Rectangle((-total_w/2, -h), total_w, h,
-                             facecolor=self.colors['substrate'],
-                             edgecolor='none', linewidth=0)
-        self.ax.add_patch(substrate)
-        
-        # Bottom ground plane (green copper)
-        gnd_bottom = Rectangle((-total_w/2, -h-t), total_w, t,
-                              facecolor=self.colors['copper'],
-                              edgecolor='none', linewidth=0)
-        self.ax.add_patch(gnd_bottom)
-        
-        # Left ground (green copper)
-        gnd_left = Rectangle((-total_w/2, 0), gw, t,
-                            facecolor=self.colors['copper'],
-                            edgecolor='none', linewidth=0)
-        self.ax.add_patch(gnd_left)
-        
-        # Right ground (green copper)
-        gnd_right = Rectangle((total_w/2 - gw, 0), gw, t,
-                             facecolor=self.colors['copper'],
-                             edgecolor='none', linewidth=0)
-        self.ax.add_patch(gnd_right)
-        
-        # Left trace (red for positive)
-        trace_left = Rectangle((-s/2 - w, 0), w, t,
-                              facecolor=self.colors['signal_pos'],
-                              edgecolor='none', linewidth=0)
-        self.ax.add_patch(trace_left)
-        
-        # Right trace (blue for negative)
-        trace_right = Rectangle((s/2, 0), w, t,
-                               facecolor=self.colors['signal_neg'],
-                               edgecolor='none', linewidth=0)
-        self.ax.add_patch(trace_right)
-        
-        self.ax.set_xlim(-total_w/2, total_w/2)
-        self.ax.set_ylim(-h-t, t)
-        
-    def draw_coplanar_waveguide(self, dims):
-        """Draw coplanar waveguide cross-section"""
-        w = dims['width']
-        t = dims['thickness']
-        g = dims['ground_gap']
-        gw = dims['ground_width']
-        h = dims['substrate_h']
-        
-        total_w = 2 * (gw + g) + w
-        
-        # Substrate
-        substrate = Rectangle((-total_w/2, -h), total_w, h,
-                             facecolor=self.colors['substrate'],
-                             edgecolor='none', linewidth=0)
-        self.ax.add_patch(substrate)
-        
-        # Bottom ground plane (green copper)
-        gnd_bottom = Rectangle((-total_w/2, -h-t), total_w, t,
-                              facecolor=self.colors['copper'],
-                              edgecolor='none', linewidth=0)
-        self.ax.add_patch(gnd_bottom)
-        
-        # Left ground (green copper)
-        gnd_left = Rectangle((-total_w/2, 0), gw, t,
-                            facecolor=self.colors['copper'],
-                            edgecolor='none', linewidth=0)
-        self.ax.add_patch(gnd_left)
-        
-        # Right ground (green copper)
-        gnd_right = Rectangle((total_w/2 - gw, 0), gw, t,
-                             facecolor=self.colors['copper'],
-                             edgecolor='none', linewidth=0)
-        self.ax.add_patch(gnd_right)
-        
-        # Signal trace (red)
-        trace = Rectangle((-w/2, 0), w, t,
-                         facecolor=self.colors['signal'],
-                         edgecolor='none', linewidth=0)
-        self.ax.add_patch(trace)
-        
-        self.ax.set_xlim(-total_w/2, total_w/2)
-        self.ax.set_ylim(-h-t, t)
-        
-    def save_bmp(self):
-        """Save the current visualization as a BMP file and run ATLC"""
-        if not self.ax.patches:
-            messagebox.showwarning("No Visualization", 
-                                  "Please generate a visualization first!")
-            return
-        
-        filename = filedialog.asksaveasfilename(
-            defaultextension=".bmp",
-            filetypes=[("BMP files", "*.bmp"), ("All files", "*.*")],
-            initialfile=f"pcb_{self.trace_type.get()}.bmp"
+        root.title("PCB Trace Calculator")
+        root.configure(bg=BG)
+        root.geometry("1100x750")
+        root.minsize(950, 700)
+        self.family = font.nametofont("TkDefaultFont").actual("family")
+        # Some X11 Tk builds map Greek letters to unrelated symbol-font glyphs.
+        symbol_font = root.tk.call("font", "actual", "TkDefaultFont", "-family", "--", "Ω")
+        self.ohm = "ohm" if symbol_font == "standard symbols l" else "Ω"
+        self.er = "Er" if self.ohm == "ohm" else "εr"
+        self._styles()
+        self.kind = tk.StringVar(value="microstrip")
+        self.unit = tk.StringVar(value="mm")
+        self.full = tk.BooleanVar()
+        self.mesh = tk.StringVar(value="Standard")
+        self.executable = shutil.which("atlc")
+        self.dimensions = {kind: defaults(kind) for kind in TYPES}
+        self.section = None
+        self.worker = ThreadPoolExecutor(max_workers=1)
+        self.future = None
+        self.cancel = Event()
+        self.output = ""
+        self._header()
+        self._type_bar()
+        body = tk.Frame(root, bg=BG)
+        body.pack(fill="both", expand=True, padx=20, pady=(0, 20))
+        self._controls(body)
+        right = tk.Frame(body, bg=BG)
+        right.pack(side="right", fill="both", expand=True)
+        self._results(right)
+        self._preview(right)
+        self._select_type()
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Return>", lambda _: self.calculate() if self.future is None else None)
+        root.bind("<Escape>", lambda _: self._cancel())
+
+    def _styles(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        normal = (self.family, 10)
+        style.configure(".", font=normal, foreground=INK, background="white")
+        style.configure("TLabel", background="white")
+        style.configure("Heading.TLabel", font=(self.family, 12, "bold"))
+        style.configure("Muted.TLabel", foreground=MUTED, font=(self.family, 9))
+        style.configure(
+            "TButton",
+            background="white",
+            bordercolor=LINE,
+            lightcolor="white",
+            darkcolor="white",
+            padding=(12, 8),
         )
-        
-        if filename:
+        style.map("TButton", background=[("active", "#eaf5f4")])
+        style.configure("Link.TButton", borderwidth=0, foreground=ACCENT, padding=(6, 4))
+        style.configure(
+            "Primary.TButton",
+            background=ACCENT,
+            foreground="white",
+            font=(self.family, 11, "bold"),
+            borderwidth=0,
+            padding=11,
+        )
+        style.map("Primary.TButton", background=[("disabled", "#94aaa9"), ("active", "#005a51")])
+        style.configure(
+            "Tab.Toolbutton",
+            padding=(3, 8),
+            font=(self.family, 10, "bold"),
+            borderwidth=1,
+            relief="flat",
+            bordercolor=LINE,
+            background="white",
+        )
+        style.map(
+            "Tab.Toolbutton",
+            background=[("selected", "#dcf3ef"), ("active", "#f7fffe")],
+            foreground=[("selected", ACCENT)],
+            bordercolor=[("selected", ACCENT)],
+            relief=[("selected", "solid")],
+        )
+        style.configure(
+            "Unit.Toolbutton", padding=(8, 4), bordercolor=LINE, background=BG, relief="flat"
+        )
+        style.map(
+            "Unit.Toolbutton", background=[("selected", ACCENT)], foreground=[("selected", "white")]
+        )
+        style.configure("TCheckbutton", background="white", foreground=MUTED)
+        style.configure(
+            "TEntry", padding=(6, 4), bordercolor=LINE, lightcolor="white", darkcolor="white"
+        )
+        style.map("TEntry", bordercolor=[("focus", ACCENT)])
+        style.configure("TCombobox", arrowsize=13, padding=4)
+        style.map("TCombobox", fieldbackground=[("readonly", "white")])
+
+    def _header(self):
+        header = tk.Frame(self.root, bg="white", padx=20, pady=12)
+        header.pack(fill="x")
+        logo = tk.Canvas(header, width=36, height=36, highlightthickness=0, bg=ACCENT)
+        logo.pack(side="left", padx=(0, 12))
+        for y in (10, 20):
+            logo.create_line(7, y + 5, 14, y + 5, 19, y, 28, y, width=2, fill="white")
+            logo.create_oval(25, y - 3, 31, y + 3, outline="white", width=2, fill=ACCENT)
+        ttk.Label(header, text="PCB Trace Calculator", font=(self.family, 16, "bold")).pack(
+            side="left"
+        )
+        ttk.Button(
+            header, text="Select ATLC...", command=self.select_solver, style="Link.TButton"
+        ).pack(side="right")
+        self.solver_status = ttk.Label(header, style="Muted.TLabel")
+        self.solver_status.pack(side="right", padx=10)
+        self._solver_status()
+
+    def _solver_status(self):
+        if self.executable:
+            self.solver_status.configure(text="●  ATLC available", foreground=ACCENT)
+        else:
+            self.solver_status.configure(text="●  ATLC not found", foreground=ERROR)
+
+    def select_solver(self):
+        path = filedialog.askopenfilename(title="Select the ATLC executable")
+        if path:
+            if not shutil.which(path):
+                messagebox.showerror("ATLC", "Select an executable file.")
+                return
+            self.executable = path
+            self._solver_status()
+            self.refresh()
+
+    def _type_bar(self):
+        bar = tk.Frame(self.root, bg=BG)
+        bar.pack(fill="x", padx=20, pady=15)
+        self.icons = {}
+        for column, (kind, name) in enumerate(TYPES.items()):
+            bar.columnconfigure(column, weight=1, uniform="type")
+            self.icons[kind] = type_icon(kind)
+            ttk.Radiobutton(
+                bar,
+                text=name,
+                image=self.icons[kind],
+                compound="top",
+                variable=self.kind,
+                value=kind,
+                command=self._select_type,
+                style="Tab.Toolbutton",
+            ).grid(row=0, column=column, sticky="ew")
+
+    def _controls(self, parent):
+        panel = tk.Frame(parent, bg="white", padx=18, pady=14)
+        panel.pack(side="left", fill="y", padx=(0, 16))
+        title = tk.Frame(panel, bg="white")
+        title.pack(fill="x", pady=(0, 8))
+        ttk.Label(title, text="Dimensions", style="Heading.TLabel").pack(side="left")
+        for unit in ("mil", "mm"):
+            ttk.Radiobutton(
+                title,
+                text=unit,
+                value=unit,
+                style="Unit.Toolbutton",
+                variable=self.unit,
+                command=self._change_unit,
+            ).pack(side="right")
+        self.fields = tk.Frame(panel, bg="white")
+        self.fields.pack(fill="x")
+        self.fields.columnconfigure(0, minsize=153)
+        self.fields.columnconfigure(1, minsize=110, weight=1)
+        self.fields.columnconfigure(2, minsize=36)
+        ttk.Separator(panel).pack(fill="x", pady=10)
+        row = tk.Frame(panel, bg="white")
+        row.pack(fill="x")
+        ttk.Label(row, text="Solver grid").pack(side="left")
+        combo = ttk.Combobox(
+            row,
+            textvariable=self.mesh,
+            state="readonly",
+            values=("Standard", "Fine"),
+            width=11,
+            font=(self.family, 10),
+        )
+        combo.pack(side="right")
+        combo.bind("<<ComboboxSelected>>", self.refresh)
+        self.notice = ttk.Label(panel, wraplength=290, style="Muted.TLabel")
+        self.notice.pack(fill="x", pady=(10, 0))
+        buttons = tk.Frame(panel, bg="white")
+        buttons.pack(side="bottom", fill="x")
+        self.run_button = ttk.Button(
+            buttons, text="Calculate impedance", command=self.calculate, style="Primary.TButton"
+        )
+        self.run_button.pack(fill="x", pady=(0, 10))
+        self.save_button = ttk.Button(buttons, text="Export BMP...", command=self.save_bmp)
+        self.save_button.pack(side="left")
+        ttk.Button(buttons, text="Reset defaults", command=self.reset, style="Link.TButton").pack(
+            side="right"
+        )
+
+    def _preview(self, parent):
+        card = tk.Frame(parent, bg="white")
+        card.pack(fill="both", expand=True)
+        bar = tk.Frame(card, bg="white")
+        bar.pack(fill="x", padx=18, pady=12)
+        ttk.Label(bar, text="Cross-section", style="Heading.TLabel").pack(side="left")
+        ttk.Checkbutton(
+            bar, text="Show full solver grid", variable=self.full, command=self._draw
+        ).pack(side="right")
+        self.preview = Preview(card, (self.family, 10))
+        self.preview.pack(fill="both", expand=True)
+        self.legend = tk.Frame(card, bg="white")
+        self.legend.pack(fill="x", padx=18, pady=13)
+
+    def _results(self, parent):
+        card = tk.Frame(parent, bg="white", padx=18, pady=14)
+        card.pack(side="bottom", fill="x", pady=(16, 0))
+        bar = tk.Frame(card, bg="white")
+        bar.pack(fill="x")
+        self.result_title = ttk.Label(bar, style="Heading.TLabel")
+        self.result_title.pack(side="left")
+        self.details_button = ttk.Button(
+            bar, text="Solver details", style="Link.TButton", command=self.show_output
+        )
+        self.details_button.pack(side="right")
+        self.metrics = tk.Frame(card, bg="white", height=72)
+        self.metrics.pack(fill="x", pady=(6, 0))
+        self.metrics.pack_propagate(False)
+        self.value = ttk.Label(self.metrics, font=(self.family, 24, "bold"), foreground=ACCENT)
+        self.value.pack(side="left", padx=(0, 22))
+        self.summary = ttk.Label(self.metrics, style="Muted.TLabel", wraplength=350)
+        self.summary.pack(side="left")
+        self.readings = tk.Frame(self.metrics, bg="white")
+
+    def _select_type(self):
+        self._fields()
+        self.refresh()
+
+    def _change_unit(self):
+        # Redraw from the original dimensions without rounding the solver inputs.
+        self._fields()
+        self._draw()
+
+    def _fields(self):
+        for widget in self.fields.winfo_children():
+            widget.destroy()
+        self.inputs = {}
+        self.entries = {}
+        for i, (key, value) in enumerate(self.dimensions[self.kind.get()].items()):
+            ttk.Label(self.fields, text=LABELS[key].replace("εr", self.er)).grid(
+                row=i, column=0, sticky="w"
+            )
+            if isinstance(value, float):
+                value = f"{value / self._factor(key):.8g}"
+            var = self.inputs[key] = tk.StringVar(value=value)
+            var.trace_add("write", lambda *_, k=key: self._edit(k))
+            entry = self.entries[key] = ttk.Entry(
+                self.fields, textvariable=var, width=10, justify="right", font=(self.family, 10)
+            )
+            entry.grid(row=i, column=1, sticky="ew", pady=3)
+            if not key.endswith("_er"):
+                ttk.Label(self.fields, text=self.unit.get(), style="Muted.TLabel").grid(
+                    row=i, column=2, padx=(6, 0), sticky="w"
+                )
+        self._mask_state()
+
+    def _factor(self, key):
+        return MM_PER_MIL if self.unit.get() == "mil" and not key.endswith("_er") else 1
+
+    def _mask_state(self):
+        if "mask_er" in self.entries:
+            thickness = self.dimensions[self.kind.get()]["mask_thickness"]
+            self.entries["mask_er"].configure(state="disabled" if thickness == 0 else "normal")
+
+    def _edit(self, key):
+        text = self.inputs[key].get()
+        values = self.dimensions[self.kind.get()]
+        try:
+            values[key] = float(text) * self._factor(key)
+        except ValueError:
+            values[key] = text
+        self._mask_state()
+        self.refresh()
+
+    def reset(self):
+        self.dimensions[self.kind.get()] = defaults(self.kind.get())
+        self._select_type()
+
+    def refresh(self, *_):
+        if self.future is not None:
+            self.cancel.set()
+        self.output = ""
+        self.section = None
+        self.readings.pack_forget()
+        self.summary.pack(side="left")
+        self.value.configure(text=f"- {self.ohm}")
+        kind = self.kind.get()
+        pair = "differential" in kind
+        self.result_title.configure(
+            text="Differential impedance" if pair else "Characteristic impedance"
+        )
+        values = self.dimensions[kind]
+        try:
+            self.section = build_section(kind, values, fine=self.mesh.get() == "Fine")
+        except ValueError as error:
+            self.notice.configure(text=str(error), foreground=ERROR)
+            self.summary.configure(
+                text="Check the dimensions before calculating.", foreground=MUTED
+            )
+        else:
+            s = self.section
+            info = f"{s.width} × {s.height} px   ·   {1000 / s.pixels_per_mm:.2f} µm per pixel"
+            if 1 in s.layer_pixels.values():
+                info += "\nThin layer (1 px). See Solver details."
+            self.notice.configure(text=info, foreground=MUTED)
+            if self.executable:
+                msg = "Calculate impedance to see ATLC results for this cross-section."
+            else:
+                msg = "Select the ATLC executable to calculate impedance. BMP export is available."
+            self.summary.configure(text=msg, foreground=MUTED)
+        self._draw()
+        self._buttons()
+
+    def _draw(self):
+        for widget in self.legend.winfo_children():
+            widget.destroy()
+        s = self.section
+        if not s:
+            self.preview.show(None)
+            return
+        fields = self.inputs
+        unit = self.unit.get()
+        width = float(fields["width"].get())
+        height = float(fields["substrate_h"].get())
+        if self.kind.get() == "stripline":
+            height += float(fields["thickness"].get())
+        spacing = f"{float(fields['spacing'].get()):.5g} {unit}" if s.differential else ""
+        self.preview.show(
+            s, f"{width:.5g} {unit}", f"{height:.5g} {unit}", self.full.get(), spacing
+        )
+        for material, name in MATERIALS.items():
+            if any(r.material == material for r in s.regions):
+                if material == "signal" and s.differential:
+                    name = "Signal +"
+                tk.Frame(self.legend, width=11, height=11, bg=PALETTE[material]).pack(side="left")
+                ttk.Label(self.legend, text=name, style="Muted.TLabel").pack(
+                    side="left", padx=(5, 16)
+                )
+
+    def _buttons(self):
+        self.save_button.configure(state="normal" if self.section else "disabled")
+        self.details_button.configure(state="normal" if self.section else "disabled")
+        if self.future is not None:
+            self.run_button.configure(text="Cancel calculation", state="normal")
+        else:
+            self.run_button.configure(
+                text="Calculate impedance",
+                state="normal" if self.section and self.executable else "disabled",
+            )
+
+    def save_bmp(self):
+        if not self.section:
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".bmp",
+            filetypes=[("BMP", "*.bmp")],
+            initialfile=f"pcb_{self.kind.get()}.bmp",
+        )
+        if path:
             try:
-                # Save to a buffer as PNG first with clean output
-                buf = io.BytesIO()
-                self.fig.savefig(buf, format='png', dpi=300, bbox_inches='tight',
-                               facecolor=self.colors['background'], pad_inches=0)
-                buf.seek(0)
-                
-                # Convert to BMP using PIL
-                img = Image.open(buf).convert('RGB')
-                img.save(filename, format='BMP')
-                buf.close()
-                
-                # Clear previous output
-                self.output_text.config(state=tk.NORMAL)
-                self.output_text.delete('1.0', tk.END)
-                
-                # Get dielectric constant from input fields
-                try:
-                    dielectric_er = self.entries['dielectric_er'].get()
-                    dielectric_rgb = self.colors['substrate'][1:]  # RGB value of the dielectric color
-                    
-                    # Write status to output
-                    self.output_text.insert(tk.END, f"Image saved to: {filename}\n")
-                    self.output_text.insert(tk.END, f"Running ATLC with Er={dielectric_er}...\n\n")
-                    self.output_text.config(state=tk.DISABLED)
-                    self.root.update()  # Update UI to show progress
-                    
-                    # Run atlc command
-                    cmd = ['atlc', f'-d{dielectric_rgb}={dielectric_er}', filename]
-                    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                    
-                    # Update output with results
-                    self.output_text.config(state=tk.NORMAL)
-                    if result.returncode == 0:
-                        self.output_text.insert(tk.END, "ATLC calculation completed successfully!\n")
-                        self.output_text.insert(tk.END, "=" * 60 + "\n")
-                        self.output_text.insert(tk.END, result.stdout)
-                        if result.stderr:
-                            self.output_text.insert(tk.END, "\n" + "=" * 60 + "\n")
-                            self.output_text.insert(tk.END, "Additional Info:\n")
-                            self.output_text.insert(tk.END, result.stderr)
-                        messagebox.showinfo("Success", f"Image saved and ATLC calculation completed!\nCheck the output panel for results.")
-                    else:
-                        self.output_text.insert(tk.END, "ATLC Error:\n")
-                        self.output_text.insert(tk.END, "=" * 60 + "\n")
-                        self.output_text.insert(tk.END, result.stderr if result.stderr else "Unknown error occurred")
-                        messagebox.showwarning("ATLC Warning", "ATLC encountered an error. Check the output panel for details.")
-                    
-                    self.output_text.config(state=tk.DISABLED)
-                    self.output_text.see(tk.END)  # Scroll to bottom
-                        
-                except subprocess.TimeoutExpired:
-                    self.output_text.config(state=tk.NORMAL)
-                    self.output_text.insert(tk.END, "\nATLC Error: Calculation timed out after 30 seconds\n")
-                    self.output_text.config(state=tk.DISABLED)
-                    messagebox.showwarning("ATLC Timeout", "ATLC timed out after 30 seconds")
-                except FileNotFoundError:
-                    self.output_text.config(state=tk.NORMAL)
-                    self.output_text.insert(tk.END, "\nATLC Error: Command not found\n")
-                    self.output_text.insert(tk.END, "Please ensure atlc is installed and in your PATH\n")
-                    self.output_text.config(state=tk.DISABLED)
-                    messagebox.showwarning("ATLC Not Found", "ATLC command not found. Please ensure atlc is installed.")
-                except Exception as atlc_error:
-                    self.output_text.config(state=tk.NORMAL)
-                    self.output_text.insert(tk.END, f"\nATLC Error: {str(atlc_error)}\n")
-                    self.output_text.config(state=tk.DISABLED)
-                    messagebox.showwarning("ATLC Error", f"ATLC error: {str(atlc_error)}")
-                    
-            except Exception as e:
-                messagebox.showerror("Error", f"Failed to save image:\n{str(e)}")
+                self.section.save_bmp(path)
+            except OSError as error:
+                messagebox.showerror("Export failed", str(error))
+                return
+            self.notice.configure(text=f"Saved {Path(path).name}", foreground=ACCENT)
+
+    def _cancel(self):
+        if self.future is not None:
+            self.cancel.set()
+            self.summary.configure(text="Calculation canceled.", foreground=MUTED)
+
+    def calculate(self):
+        if self.future is not None:
+            self._cancel()
+            return
+        if not self.section or not self.executable:
+            return
+        self.cancel = Event()
+        self.readings.pack_forget()
+        self.summary.pack(side="left")
+        self.output = ""
+        self.value.configure(text=f"- {self.ohm}")
+        self.summary.configure(text="Running ATLC...", foreground=ACCENT)
+        self.future = self.worker.submit(solve, self.section, self.executable, cancel=self.cancel)
+        self._buttons()
+        self.root.after(100, self._poll)
+
+    def _poll(self):
+        if not self.future.done():
+            self.root.after(100, self._poll)
+            return
+        future, self.future = self.future, None
+        self._buttons()
+        if self.cancel.is_set():
+            return
+        try:
+            result = future.result()
+        except (OSError, SolverError) as error:
+            self.output = str(error)
+            self.summary.configure(text=self.output.splitlines()[0], foreground=ERROR)
+        else:
+            self.output = result.output
+            self.value.configure(text=f"{result.impedance:.2f} {self.ohm}")
+            self._show_readings(result)
+
+    def _show_readings(self, result):
+        self.summary.pack_forget()
+        self.readings.pack(side="left", fill="x", expand=True)
+        for widget in self.readings.winfo_children():
+            widget.destroy()
+        metrics = (
+            [
+                ("Zodd", "Odd mode", self.ohm),
+                ("Zeven", "Even mode", self.ohm),
+                ("Zcomm", "Common", self.ohm),
+            ]
+            if self.section.differential
+            else [
+                ("Er", f"Effective {self.er}", ""),
+                ("C", "Capacitance", "pF/m"),
+                ("L", "Inductance", "nH/m"),
+            ]
+        )
+        for key, label, unit in metrics:
+            if key in result.values:
+                cell = tk.Frame(self.readings, bg="white")
+                cell.pack(side="left", expand=True)
+                ttk.Label(cell, text=label, style="Muted.TLabel").pack(anchor="w")
+                ttk.Label(
+                    cell, text=f"{result.values[key]:.5g} {unit}", font=(self.family, 10, "bold")
+                ).pack(anchor="w", pady=(2, 0))
+
+    def show_output(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("ATLC solver details")
+        dialog.transient(self.root)
+        dialog.configure(bg=BG)
+        box = ScrolledText(dialog, wrap="word", width=80, height=20, padx=16, pady=16)
+        box.pack(fill="both", expand=True)
+        args = " ".join(dielectric_args(self.section))
+        dimensions = self.dimensions[self.kind.get()]
+        s = self.section
+        lines = [
+            TYPES[self.kind.get()],
+            (
+                f"{self.mesh.get()} grid, {s.width} × {s.height} px, "
+                f"{1000 / s.pixels_per_mm:.3f} µm per pixel"
+            ),
+            "",
+        ]
+        for key, value in dimensions.items():
+            if key == "mask_er" and self.section.mask_er is None:
+                continue
+            unit = "" if key.endswith("_er") else " mm"
+            lines.append(f"{LABELS[key].replace('εr', self.er)} = {value:.10g}{unit}")
+        lines.extend(["", "Rendered layer thicknesses"])
+        for name, pixels in s.layer_pixels.items():
+            lines.append(f"{name} = {pixels} px ({1000 * pixels / s.pixels_per_mm:.3f} µm)")
+        lines.extend(
+            ["", "For a BMP exported as trace.bmp", f"atlc -s -S {args} trace.bmp", "", self.output]
+        )
+        text = "\n".join(lines)
+        box.insert("1.0", text)
+        box.configure(state="disabled")
+
+        def copy():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            copy_button.configure(text="Copied")
+
+        copy_button = ttk.Button(dialog, text="Copy details", command=copy)
+        copy_button.pack(side="left", padx=8, pady=8)
+        ttk.Button(dialog, text="Close", command=dialog.destroy).pack(side="right", padx=8, pady=8)
+
+    def close(self):
+        self.cancel.set()
+        self.worker.shutdown(wait=False)
+        self.root.destroy()
 
 
 def main():
     root = tk.Tk()
-    app = PCBTraceVisualizer(root)
+    PCBTraceVisualizer(root)
     root.mainloop()
 
 
